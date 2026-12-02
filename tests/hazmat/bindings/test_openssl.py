@@ -2,6 +2,7 @@
 # 2.0, and the BSD License. See the LICENSE file in the root of this repository
 # for complete details.
 
+import datetime
 import os
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import textwrap
 
 import pytest
 
+from cryptography import x509
 from cryptography.exceptions import InternalError
 from cryptography.hazmat.bindings._rust import openssl as rust_openssl
 from cryptography.hazmat.bindings.openssl.binding import (
@@ -16,6 +18,9 @@ from cryptography.hazmat.bindings.openssl.binding import (
     _openssl_assert,
     _verify_package_version,
 )
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 # S/MIME multipart/signed message whose PKCS#7 SignedData carries an empty
 # digestAlgorithms SET (OpenSSL's test/smime-eml/pkcs7-empty-digest-set.eml).
@@ -189,6 +194,82 @@ class TestOpenSSL:
         )
         assert proc.returncode == 0, proc.stderr
         assert proc.stdout == b"OK"
+
+    def test_x509_check_host_skips_othername_san(self):
+        # CVE-2024-6119: OpenSSL's hostname check took an otherName
+        # subjectAltName as a dNSName candidate and read the OTHERNAME as an
+        # ASN1_STRING (a type confusion that can crash the checker). Such a
+        # SAN also counted as "SAN present", which turned off the subject CN
+        # fallback. A fixed library skips otherName SANs for hostname checks,
+        # so a certificate whose only SAN is an otherName still matches its
+        # CN; the vulnerable one reports X509_V_ERR_HOSTNAME_MISMATCH.
+        b = Binding()
+        if b.lib.CRYPTOGRAPHY_IS_BORINGSSL:
+            pytest.skip("Requires the OpenSSL subject CN fallback")
+        lib, ffi = b.lib, b.ffi
+
+        host = b"mx1.example.com"
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name(
+            [x509.NameAttribute(NameOID.COMMON_NAME, host.decode("ascii"))]
+        )
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(1)
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(
+                x509.SubjectAlternativeName(
+                    [
+                        # Microsoft UPN otherName, UTF8String value.
+                        x509.OtherName(
+                            type_id=x509.ObjectIdentifier(
+                                "1.3.6.1.4.1.311.20.2.3"
+                            ),
+                            value=b"\x0c\x0fjoe@example.com",
+                        )
+                    ]
+                ),
+                critical=False,
+            )
+            .sign(key, hashes.SHA256())
+        )
+        der = cert.public_bytes(serialization.Encoding.DER)
+        der_buf = ffi.new("char[]", der)
+        bio = lib.BIO_new_mem_buf(der_buf, len(der))
+        assert bio != ffi.NULL
+        bio = ffi.gc(bio, lib.BIO_free)
+        x509_cert = lib.d2i_X509_bio(bio, ffi.NULL)
+        assert x509_cert != ffi.NULL
+        x509_cert = ffi.gc(x509_cert, lib.X509_free)
+
+        store = lib.X509_STORE_new()
+        assert store != ffi.NULL
+        store = ffi.gc(store, lib.X509_STORE_free)
+        assert lib.X509_STORE_add_cert(store, x509_cert) == 1
+        param = lib.X509_VERIFY_PARAM_new()
+        assert param != ffi.NULL
+        param = ffi.gc(param, lib.X509_VERIFY_PARAM_free)
+        assert lib.X509_VERIFY_PARAM_set1_host(param, host, len(host)) == 1
+        assert lib.X509_STORE_set1_param(store, param) == 1
+
+        store_ctx = lib.X509_STORE_CTX_new()
+        assert store_ctx != ffi.NULL
+        store_ctx = ffi.gc(store_ctx, lib.X509_STORE_CTX_free)
+        assert (
+            lib.X509_STORE_CTX_init(store_ctx, store, x509_cert, ffi.NULL)
+            == 1
+        )
+        res = lib.X509_verify_cert(store_ctx)
+        err = lib.X509_STORE_CTX_get_error(store_ctx)
+        lib.ERR_clear_error()
+        assert err != lib.X509_V_ERR_HOSTNAME_MISMATCH
+        assert err == lib.X509_V_OK, err
+        assert res == 1
 
     def test_version_mismatch(self):
         with pytest.raises(ImportError):
